@@ -1,0 +1,353 @@
+// =============================================================================
+// Codity — Distributed Job Scheduler
+// Prisma Schema
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "./generated"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum JobStatus {
+  QUEUED
+  SCHEDULED
+  CLAIMED
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+  DEAD
+}
+
+enum RetryStrategy {
+  FIXED
+  LINEAR
+  EXPONENTIAL
+}
+
+enum WorkerStatus {
+  ACTIVE
+  IDLE
+  DEAD
+}
+
+enum ExecutionStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  TIMED_OUT
+}
+
+enum LogLevel {
+  DEBUG
+  INFO
+  WARN
+  ERROR
+}
+
+enum WorkflowStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+// =============================================================================
+// IDENTITY & MULTI-TENANCY
+// =============================================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  memberships OrgMember[]
+
+  @@map("users")
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  members  OrgMember[]
+  projects Project[]
+
+  @@map("organizations")
+}
+
+model OrgMember {
+  id        String   @id @default(cuid())
+  userId    String   @map("user_id")
+  orgId     String   @map("org_id")
+  role      Role     @default(MEMBER)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+  @@map("org_members")
+}
+
+// =============================================================================
+// PROJECTS & QUEUES
+// =============================================================================
+
+model Project {
+  id        String   @id @default(cuid())
+  orgId     String   @map("org_id")
+  name      String
+  slug      String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  org    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  queues Queue[]
+
+  @@unique([orgId, slug])
+  @@index([orgId])
+  @@map("projects")
+}
+
+model RetryPolicy {
+  id              String        @id @default(cuid())
+  strategy        RetryStrategy @default(EXPONENTIAL)
+  maxAttempts     Int           @default(3) @map("max_attempts")
+  initialDelayMs  Int           @default(1000) @map("initial_delay_ms")
+  maxDelayMs      Int           @default(30000) @map("max_delay_ms")
+  createdAt       DateTime      @default(now()) @map("created_at")
+
+  queues Queue[]
+
+  @@map("retry_policies")
+}
+
+model Queue {
+  id             String   @id @default(cuid())
+  projectId      String   @map("project_id")
+  retryPolicyId  String?  @map("retry_policy_id")
+  name           String
+  slug           String
+  priority       Int      @default(5)           // 1 (lowest) – 10 (highest)
+  maxConcurrency Int      @default(5)   @map("max_concurrency")
+  isPaused       Boolean  @default(false) @map("is_paused")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  retryPolicy RetryPolicy? @relation(fields: [retryPolicyId], references: [id])
+  jobs        Job[]
+  workers     Worker[]
+
+  @@unique([projectId, slug])
+  @@index([projectId])
+  @@map("queues")
+}
+
+// =============================================================================
+// JOBS
+// =============================================================================
+
+model Job {
+  id              String    @id @default(cuid())
+  queueId         String    @map("queue_id")
+  name            String                        // Human-readable job name/type
+  payload         Json      @default("{}")      // JSONB — the job's input data
+  status          JobStatus @default(QUEUED)
+  priority        Int       @default(5)         // Per-job priority override
+  idempotencyKey  String?   @map("idempotency_key")
+
+  // Timing
+  scheduledAt     DateTime? @map("scheduled_at")    // When to run (null = immediately)
+  createdAt       DateTime  @default(now()) @map("created_at")
+  claimedAt       DateTime? @map("claimed_at")
+  startedAt       DateTime? @map("started_at")
+  completedAt     DateTime? @map("completed_at")
+
+  // Retry tracking
+  attemptCount    Int       @default(0) @map("attempt_count")
+  maxAttempts     Int       @default(3) @map("max_attempts")
+
+  // Cron (null for one-shot jobs)
+  cronExpression  String?   @map("cron_expression")
+
+  // Webhook (optional — for HTTP-based job execution)
+  webhookUrl      String?   @map("webhook_url")
+
+  // Worker assignment
+  workerId        String?   @map("worker_id")
+
+  // Workflow
+  workflowId      String?   @map("workflow_id")
+  dependsOnJobId  String?   @map("depends_on_job_id")  // Simple single dependency
+
+  queue      Queue          @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  worker     Worker?        @relation(fields: [workerId], references: [id])
+  workflow   Workflow?      @relation(fields: [workflowId], references: [id])
+  dependsOn  Job?           @relation("JobDependencies", fields: [dependsOnJobId], references: [id])
+  dependents Job[]          @relation("JobDependencies")
+  executions JobExecution[]
+  scheduled  ScheduledJob?
+  dlqEntry   DeadLetterEntry?
+
+  @@unique([queueId, idempotencyKey], map: "jobs_idempotency_unique")  // Partial — only when key is non-null
+  @@index([queueId, status, priority(sort: Desc), scheduledAt])  // Core queue-polling index
+  @@index([status, scheduledAt])                                 // Scheduler index
+  @@index([workerId])
+  @@index([workflowId])
+  @@map("jobs")
+}
+
+// =============================================================================
+// JOB EXECUTIONS & LOGS
+// =============================================================================
+
+model JobExecution {
+  id            String          @id @default(cuid())
+  jobId         String          @map("job_id")
+  workerId      String          @map("worker_id")
+  attemptNumber Int             @map("attempt_number")
+  status        ExecutionStatus @default(RUNNING)
+  startedAt     DateTime        @default(now()) @map("started_at")
+  finishedAt    DateTime?       @map("finished_at")
+  durationMs    Int?            @map("duration_ms")
+  errorMessage  String?         @map("error_message")
+  errorStack    String?         @map("error_stack")
+  result        Json?           // Store any output/return value
+
+  job    Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  worker Worker   @relation(fields: [workerId], references: [id])
+  logs   JobLog[]
+
+  @@index([jobId])
+  @@index([workerId])
+  @@map("job_executions")
+}
+
+model JobLog {
+  id          String   @id @default(cuid())
+  executionId String   @map("execution_id")
+  level       LogLevel @default(INFO)
+  message     String
+  metadata    Json?    // Optional structured data attached to log line
+  timestamp   DateTime @default(now())
+
+  execution JobExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+
+  @@index([executionId, timestamp])
+  @@map("job_logs")
+}
+
+// =============================================================================
+// WORKERS
+// =============================================================================
+
+model Worker {
+  id           String       @id @default(cuid())
+  queueId      String       @map("queue_id")
+  hostname     String
+  pid          Int
+  status       WorkerStatus @default(IDLE)
+  registeredAt DateTime     @default(now()) @map("registered_at")
+  lastSeenAt   DateTime     @default(now()) @map("last_seen_at")
+
+  queue      Queue          @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  jobs       Job[]
+  executions JobExecution[]
+  heartbeats WorkerHeartbeat[]
+
+  @@index([queueId, status])
+  @@map("workers")
+}
+
+model WorkerHeartbeat {
+  id        String   @id @default(cuid())
+  workerId  String   @map("worker_id")
+  timestamp DateTime @default(now())
+
+  worker Worker @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  @@index([workerId, timestamp(sort: Desc)])
+  @@map("worker_heartbeats")
+}
+
+// =============================================================================
+// SCHEDULED JOBS (Recurring / Cron)
+// =============================================================================
+
+model ScheduledJob {
+  id             String   @id @default(cuid())
+  jobId          String   @unique @map("job_id")  // The template job
+  cronExpression String   @map("cron_expression")
+  timezone       String   @default("UTC")
+  nextRunAt      DateTime @map("next_run_at")
+  lastRunAt      DateTime? @map("last_run_at")
+  isActive       Boolean  @default(true) @map("is_active")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([nextRunAt, isActive])
+  @@map("scheduled_jobs")
+}
+
+// =============================================================================
+// DEAD LETTER QUEUE
+// =============================================================================
+
+model DeadLetterEntry {
+  id              String   @id @default(cuid())
+  jobId           String   @unique @map("job_id")
+  queueId         String   @map("queue_id")
+  originalPayload Json     @map("original_payload")
+  failedAt        DateTime @default(now()) @map("failed_at")
+  reason          String
+  attemptCount    Int      @map("attempt_count")
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([queueId])
+  @@index([failedAt])
+  @@map("dead_letter_queue")
+}
+
+// =============================================================================
+// WORKFLOW DEPENDENCIES (Bonus Feature)
+// =============================================================================
+
+model Workflow {
+  id          String         @id @default(cuid())
+  name        String
+  projectId   String         @map("project_id")
+  status      WorkflowStatus @default(PENDING)
+  createdAt   DateTime       @default(now()) @map("created_at")
+  completedAt DateTime?      @map("completed_at")
+
+  jobs Job[]
+
+  @@index([projectId, status])
+  @@map("workflows")
+}
